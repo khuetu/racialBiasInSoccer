@@ -1,0 +1,845 @@
+---
+title: "712_Project_Modeling"
+output: html_document
+date: "2026-11-20"
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+set.seed(280803)
+```
+
+```{r}
+## Data
+library(tidyverse)
+library(cowplot)
+library(patchwork)
+library(ggplot2)
+library(glmhelpR)
+library(MASS)
+library(lme4)
+library(glmmTMB)
+library(topmodels)
+library(knitr)
+library(kableExtra)
+library(gtsummary)
+soccer <- read_csv("https://sta712-f26.github.io/project/many-analysts.csv")
+
+library(conflicted)
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+
+## Data preprocessing
+### Make position, club, leagueCountry, Alpha_3 into factors
+factors <- c("club", "leagueCountry", "Alpha_3")
+soccer_processed <- soccer |>
+  mutate(across(all_of(factors), as.factor)) |>
+  mutate(ejections = yellowReds + redCards,
+         position  = na_if(as.character(position), "NA"),
+         pos_group = case_when(
+            position == "Goalkeeper" ~ "Goalkeeper",
+            str_detect(position, regex("back", ignore_case = TRUE)) ~ "Defender",
+            str_detect(position, "Midfielder") ~ "Midfielder",
+            str_detect(position, "Winger|Forward") ~ "Forward"
+          ),
+         pos_group = factor(pos_group),
+         avg_rate = (rater1 + rater2) / 2
+  )
+
+### Remove missingness 
+soccer_complete <- soccer_processed |> 
+    drop_na(yellowCards, ejections, games, avg_rate, pos_group, leagueCountry, playerShort, refNum)
+
+### Check the number of players and referees after remove NA 
+soccer_complete |> distinct(playerShort) |> count()
+soccer_complete |> distinct(refNum) |> count()
+
+## returns empty
+soccer_processed |>
+    filter(ejections > games)
+```
+
+## Data Summaries 
+```{r}
+## Descriptive summaries 
+tbl_players <- soccer_processed |>
+  ### ------------- Summarize data by player to get player level data ----------
+  group_by(playerShort) |>
+  summarize(
+    avg_rate = first(avg_rate),  # player traits are constant across referees
+    pos_group = first(pos_group),
+    leagueCountry = first(leagueCountry),
+    height = first(height),
+    weight = first(weight),
+    n_refs = n(), # number of referees the player met
+    games = sum(games),
+    yellowCards = sum(yellowCards),
+    ejections = sum(ejections),
+    .groups = "drop"
+  ) |>
+  ### --------------- Mutate to create new variable of interests ---------------
+  mutate(
+    yellow_per_game = yellowCards / games,
+    any_ejection = ejections > 0,
+    #### as there are 9 distinct levels, we would want to group it for simpler summaries
+    skin_group = case_when( 
+      is.na(avg_rate) ~ "Not rated",
+      avg_rate < 0.5 ~ "Lighter (< 0.5)",
+      avg_rate == 0.5 ~ "Neutral (0.5)",
+      avg_rate > 0.5 ~ "Darker (> 0.5)"
+    ),
+    skin_group = factor(skin_group, 
+                        levels = c("Lighter (< 0.5)", "Neutral (0.5)", "Darker (> 0.5)", "Not rated"))
+  ) |>
+  select(skin_group, avg_rate, pos_group, leagueCountry, height, weight,
+         n_refs, games, yellowCards, yellow_per_game, ejections, any_ejection) |>
+  ### ------------------ Use gtsummary to make a table output ------------------
+  tbl_summary( 
+    by = skin_group,
+    type = list(c(avg_rate, height, weight, n_refs, games,
+                  yellowCards, yellow_per_game, ejections) ~ "continuous2"),
+    statistic = all_continuous2() ~ c("{mean} ({sd})", "{median} ({p25}, {p75})"),
+    digits = list(c(avg_rate, yellow_per_game) ~ 2),
+    label = list(
+      avg_rate ~ "Skin tone rating (0-1)",
+      pos_group ~ "Position",
+      leagueCountry ~ "League",
+      height ~ "Height (cm)",
+      weight ~ "Weight (kg)",
+      n_refs ~ "Referees encountered",
+      games ~ "Games played",
+      yellowCards ~ "Yellow cards",
+      yellow_per_game ~ "Yellow cards per game",
+      ejections ~ "Ejections",
+      any_ejection ~ "Ever ejected"
+    ),
+    missing_text = "Missing"
+  ) |>
+  add_overall() |>
+  bold_labels()
+
+tbl_players
+### Output latex 
+tbl_players |> 
+  kable(format = "latex", booktabs = TRUE) %>%
+  save_kable("tbl_players.tex")
+```
+
+```{r}
+# Player-referee pair level summaries 
+tbl_pair <- soccer_processed |>
+  mutate(any_yellow = yellowCards > 0, any_ejection = ejections > 0) |>
+  select(games, yellowCards, any_yellow, ejections, any_ejection) |>
+  tbl_summary(
+    type = list(c(games, yellowCards, ejections) ~ "continuous2"),
+    statistic = all_continuous2() ~ c("{mean} ({sd})", "{median} ({p25}, {p75})", "{min}, {max}"),
+    digits = all_continuous2() ~ 2,
+    label = list(
+      games ~ "Games together",
+      yellowCards ~ "Yellow cards",
+      any_yellow ~ "Any yellow card",
+      ejections ~ "Ejections",
+      any_ejection ~ "Any ejection"
+    )
+  ) |>
+  bold_labels()
+
+tbl_pair
+### Output latex 
+tbl_pair |> 
+  kable(format = "latex", booktabs = TRUE) %>%
+  save_kable("tbl_pair.tex")
+```
+
+```{r}
+### Look at player who play a lot of games
+soccer_processed |> slice_max(games, n = 3, with_ties = FALSE)
+```
+
+```{r}
+ref_level <- soccer_processed |>
+  group_by(refNum) |>
+  summarise(ref_games = sum(games))
+
+### median 
+median(ref_level$ref_games) 
+
+### officiated less than 5 games 
+sum(ref_level$ref_games <= 5)
+```
+
+```{r}
+soccer_processed |>
+  group_by(Alpha_3) |>  ## equivalent to ref country 
+  summarise(games = sum(games)) |> 
+  slice_max(games, n = 10) ## saw that top four account for most 
+
+soccer_processed |>
+  group_by(Alpha_3) |> ## equivalent to ref country 
+  summarise(games = sum(games)) |>
+  mutate(share = games / sum(games) * 100) |>
+  slice_max(share, n = 4) |>
+  pull(share) |>
+  sum()
+```
+
+## EDA
+### Skin Tone Raters Agreement
+```{r, fig.cap = "Figure: Cross-tabulation of skin tone ratings from rater 1 and rater 2 (one row per rated player)."}
+p1 <- soccer_processed |>
+  distinct(playerShort, rater1, rater2) |>
+  drop_na() |>
+  count(rater1, rater2) |>
+  ggplot(aes(x = factor(rater1), y = factor(rater2), fill = n)) +
+  geom_tile() +
+  geom_text(aes(label = n)) +
+  scale_fill_gradient(low = "white", high = "#F8766D") +
+  labs(title = "Agreement between skin tone raters",
+       x = "Rater 1 (0 = very light, 1 = very dark)",
+       y = "Rater 2 (0 = very light, 1 = very dark)",
+       fill = "Players") +
+  theme_bw() + theme(panel.grid = element_blank())
+
+ggsave("raters_crosstab.png", plot = p1, width = 7, height = 4, dpi = 300)
+p1
+```
+
+
+```{r}
+p1 <- soccer_complete |>
+  filter(games > 0) |>
+  mutate(card_rate = yellowCards / games) |> 
+  ggplot(aes(x = card_rate,
+             # share of pairs in each bin, within each skin-tone panel
+             y = after_stat(count / ave(count, group, FUN = sum)),
+             fill = factor(avg_rate))) +
+  geom_histogram(binwidth = 0.1, boundary = 0, show.legend = FALSE) +
+  facet_wrap(~ avg_rate,
+             labeller = labeller(avg_rate = \(x) paste0("Skin tone = ", x))) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(x = "Yellow cards per game (per player–referee pair)",
+       y = "Proportion of player–referee pairs") +
+  theme_bw()
+
+ggsave("yellow_player_gameskin.pdf", plot = p1, width = 7, height = 5)
+p1
+```
+
+
+### Ejections (red cards and double yellow cards) by skin tone
+```{r, fig.cap = "Figure: Ejections (red cards and double yellow cards) by skin tone. Labels give the number of players in each group."}
+p1 <- soccer_complete |> filter(!is.na(avg_rate)) |>
+  group_by(avg_rate) |>
+  summarise(games = sum(games), 
+            ej = sum(ejections), 
+            rate = ej / games * 100, 
+            players = n_distinct(playerShort)) |>
+  ggplot(aes(avg_rate, rate)) +
+  geom_col(aes(fill = factor(avg_rate)), show.legend = FALSE) +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.125)) +
+  geom_text(aes(label = paste0("n = ", players)), vjust = -0.6, size = 3) +
+  labs(x = "Average skin tone rating (0 = very light, 1 = very dark)", y = "Ejections per 100 game") +
+  theme_bw()
+
+p2 <- soccer_complete |>
+  group_by(playerShort) |>
+  summarise(avg_rate      = first(avg_rate),
+            pos_group     = first(pos_group),
+            leagueCountry = first(leagueCountry),
+            games         = sum(games),
+            ej            = sum(ejections),
+            .groups = "drop") |>
+  mutate(rate100 = ej / games * 100) |> 
+  ggplot(aes(avg_rate, rate100)) +
+  geom_jitter(aes(size = games), width = 0.03, height = 0,
+              alpha = 0.2, colour = "grey40") +
+  coord_cartesian(ylim = c(0, 5)) +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.125)) +
+  scale_size_area(name = "Games") +
+  labs(x = "Average skin tone rating (0 = very light, 1 = very dark)",
+       y = "Ejections per 100 games (per player)") +
+  theme_bw()
+
+ggsave("ejc_byskin.pdf", plot = p1 + p2, width = 10, height = 5)
+p1 + p2
+```
+
+```{r, fig.cap = "Figure: Ejections per 100 games by position group (left) and league (right), separately for players with lighter (0 to 0.5) and darker (> 0.5) average skin tone ratings."}
+soccer_processed |>
+  filter(!is.na(avg_rate)) |>
+  mutate(tone = if_else(avg_rate > 0.5, "Darker (> 0.5)", "Lighter (0 to 0.5)"),
+         Position = replace_na(as.character(pos_group), "Missing"),
+         League = as.character(leagueCountry)) |>
+  pivot_longer(cols = c(Position, League), names_to = "variable", values_to = "group") |>
+  group_by(variable, group, tone) |>
+  summarise(rate = sum(ejections) / sum(games) * 100, .groups = "drop") |>
+  ggplot(aes(x = group, y = rate, fill = tone)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ fct_rev(variable), scales = "free_x") +
+  labs(title = "Ejection rate by position group and league",
+       x = NULL,
+       y = "Ejections per 100 games",
+       fill = "Skin tone") +
+  theme_bw()
+```
+
+
+# 1. Model number of yellow cards 
+We look at NB Log-Linear Mixed Model and Poisson Log-Linear Mixed Model. 
+$$
+\begin{align*}
+\text{Yellow Cards}_{ijk} \, | \, u_{0j} , v_{0k} &\sim NB(\mu_{ijk}, r) \\ 
+\log(\mu_{ijk}) &= (\beta_0 + u_{0j} + v_{0k}) + \log(\text{Games}_{ijk}) \\
+                  & + \beta_1 \text{Avg Rate}_{ijk} + \beta_2 \text{Forward}_{ijk} + 
+                    \beta_3 \text{Goalkeeper}_{ijk} + \beta_4 \text{Midfielder}_{ijk} \\
+                  & + \beta_5 \text{FranceLeague}_{ijk} + \beta_6 \text{GermanyLeague}_{ijk} + 
+                    \beta_7 \text{SpainLeague}_{ijk}
+\end{align*} 
+$$
+```{r}
+yellow_nb <- glmmTMB(yellowCards ~ avg_rate + pos_group + leagueCountry +
+                       (1 | playerShort) + (1 | refNum) +
+                       offset(log(games)),
+                     family = nbinom2,
+                     data = soccer_complete)
+```
+
+$$
+\begin{align*}
+\text{Yellow Cards}_{ijk} \, | \, w_{0j} , m_{0k}) &\sim Pois(\lambda_{ijk}) \\ 
+\log(\lambda_{ijk}) &= (\alpha_0 + w_{0j} + m_{0k}) \\ 
+                  & + \alpha_1 \text{Avg Rate}_{ijk} + \alpha_2 \text{Forward}_{ijk} + 
+                    \alpha_3 \text{Goalkeeper}_{ijk} + \alpha_4 \text{Midfielder}_{ijk} \\
+                  & + \alpha_5 \text{FranceLeague}_{ijk} + \alpha_6 \text{GermanyLeague}_{ijk} + 
+                    \alpha_7 \text{SpainLeague}_{ijk}
+\end{align*} 
+$$
+```{r}
+yellow_pois <- glmmTMB(yellowCards ~ avg_rate + pos_group + leagueCountry +
+                       (1 | playerShort) + (1 | refNum) +
+                       offset(log(games)),
+                     family = poisson(link = "log"),
+                     data = soccer_complete)
+```
+
+## Model Output
+```{r}
+summary(yellow_nb)$coefficients$cond
+as.data.frame(summary(yellow_nb)$coefficients$cond) |> 
+  kable(format = "latex", booktabs = TRUE) %>%
+  save_kable("yellow_fixed.tex")
+
+summary(yellow_pois)$coefficients$cond
+```
+
+## Model diagnostics 
+```{r}
+### rootogram 
+exp_fitted_nb <- data.frame(
+  cards = 0:14, 
+  expected = sapply(c(0:14), function(j) sum(dnbinom(j, mu = fitted(yellow_nb), # mean 
+                                             size = sigma(yellow_nb)))) # dispersion
+)
+
+exp_fitted_pois <- data.frame(
+  cards = 0:14, 
+  expected = sapply(c(0:14), function(j) sum(dpois(j, lambda = fitted(yellow_pois))))
+)
+
+exp_fitted_zr_pois <- data.frame(
+  cards = 0:14, 
+  expected = sapply(c(0:14), function(j) sum(dpois(j, lambda = fitted(yellow_pois))))
+)
+
+#### Plot 
+p1 <- soccer_complete |>  
+      ggplot() +
+      geom_histogram(aes(x = yellowCards), 
+                     binwidth = 1, color = "black", fill = "grey70", linewidth = 0.4) + 
+      geom_line(data = exp_fitted_nb, 
+                aes(x = cards, y = expected), color = "red", linewidth = 1) +
+      geom_point(data = exp_fitted_nb, 
+                 aes(x = cards, y = expected), color = "red", size = 2) + 
+      scale_y_sqrt() + 
+      theme_bw() +
+      labs(y = "sqrt(Frequency)")
+
+p2 <- soccer_complete |>  
+      ggplot() +
+      geom_histogram(aes(x = yellowCards), 
+                     binwidth = 1, color = "black", fill = "grey70", linewidth = 0.4) + 
+      geom_line(data = exp_fitted_pois, 
+                aes(x = cards, y = expected), color = "red", linewidth = 1) +
+      geom_point(data = exp_fitted_pois, 
+                 aes(x = cards, y = expected), color = "red", size = 2) + 
+      scale_y_sqrt() + 
+      theme_bw() +
+      labs(y = "sqrt(Frequency)", 
+           title = "Poisson")
+
+#### save image  
+ggsave("yellow_rootogam.png", plot = p1, width = 7, height = 4, dpi = 300)
+p1 + p2 
+```
+
+```{r}
+#### Plot four diagnostic at once  
+p1 <- soccer_complete |>
+  ggplot(aes(sample = residuals(yellow_nb, type = "dunn-smyth"))) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles", 
+       title = "Conditional Residuals")
+
+p2 <- soccer_complete |>
+  mutate(resid = residuals(yellow_nb, type = "dunn-smyth"), 
+         predicted = predict(yellow_nb, type = "response")) |>
+  select(predicted, resid) |>
+  ggplot(aes(x = predicted, y = resid)) +
+  geom_point() +
+  geom_smooth() +
+  theme_bw() +
+  labs(x = "Predicted",
+       y = "Dunn-Smyth Residual", 
+       title = "Randomized Quantile Residuals")
+
+p3 <- as.data.frame(ranef(yellow_nb)$cond$playerShort) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted Player Random Effects")
+
+p4 <- as.data.frame(ranef(yellow_nb)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted Referee Random Effects")
+
+#### Plot 
+ggsave("yellow_modeldiag.pdf", plot = p1 + p2 + p3 + p4, width = 10, height = 7)
+ggsave("yellow_modeldiag.png", plot = p1 + p2 + p3 + p4, width = 10, height = 7, dpi = 300)
+p1 + p2 + p3 + p4
+```
+
+### Conditional Residuals 
+```{r}
+p1 <- soccer_complete |>
+  ggplot(aes(sample = residuals(yellow_nb, type = "dunn-smyth"))) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Negative Binomial")
+
+p2 <- soccer_complete |>
+  ggplot(aes(sample = residuals(yellow_pois, type = "dunn-smyth"))) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Poisson")
+
+ggsave("yellow_condres.pdf", plot = p1, width = 7, height = 4)
+p1 + p2
+```
+
+### Randomized Quantile Residual
+```{r}
+p1 <- soccer_complete |>
+  mutate(resid = residuals(yellow_nb, type = "dunn-smyth"), 
+         predicted = predict(yellow_nb, type = "response")) |>
+  select(predicted, resid) |>
+  ggplot(aes(x = predicted, y = resid)) +
+  geom_point() +
+  geom_smooth() +
+  theme_bw() +
+  labs(x = "Predicted",
+       y = "Dunn-Smyth Residual",
+       title = "Negative Binomial")
+
+p2 <- soccer_complete |>
+  mutate(resid = residuals(yellow_pois, type = "dunn-smyth"), 
+         predicted = predict(yellow_pois, type = "response")) |>
+  select(predicted, resid) |>
+  ggplot(aes(x = predicted, y = resid)) +
+  geom_point() +
+  geom_smooth() +
+  theme_bw() +
+  labs(x = "Predicted",
+       y = "Dunn-Smyth Residual",
+       title = "Poisson")
+
+ggsave("yellow_quantile.pdf", plot = p1, width = 7, height = 4)
+p1 + p2
+```
+
+
+### Random Effects (Intercepts for Players and Refs)
+```{r}
+p1 <- as.data.frame(ranef(yellow_nb)$cond$playerShort) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Negative Binomial")
+
+p2 <- as.data.frame(ranef(yellow_pois)$cond$playerShort) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Poisson")
+
+ggsave("yellow_playerqq.pdf", plot = p1, width = 7, height = 4)
+p1 + p2
+```
+
+```{r}
+p1 <- as.data.frame(ranef(yellow_nb)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Negative Binomial")
+
+p2 <- as.data.frame(ranef(yellow_pois)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Poisson")
+
+ggsave("yellow_refqq.pdf", plot = p1, width = 7, height = 4)
+p1 + p2
+```
+
+#### Try to add a random slope for referee random effects 
+Given that the referee random effect looked like it is deviating from the normal reference line, we want to try and add random slope
+```{r}
+yellow_nb_randintercept <- glmmTMB(yellowCards ~ avg_rate + pos_group + leagueCountry + 
+                                     (1 | playerShort) + (avg_rate | refNum) # try pos_group, leagueCountry also but the random effect q-q plot is still pretty awkward 
+                                     + offset(log(games)),
+                                   family = nbinom2,
+                                   data = soccer_complete)
+```
+
+```{r}
+## still not a straight line 
+as.data.frame(ranef(yellow_nb_randintercept)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted random effects, \n normal QQ plot")
+```
+
+#### Try to filter ref with a lot of games: 
+Result showed that we should go w NB without random slope as this deviation from normality is not something a random slope could change, but rather data sparsity. 
+```{r}
+p1 <- as.data.frame(ranef(yellow_nb)) |> # cols: grpvar, term, grp, condval, condsd
+  filter(grpvar == "refNum", term == "(Intercept)") |> 
+  mutate(grp = as.character(grp)) |> 
+  left_join(
+    soccer_complete |>
+      group_by(refNum) |>
+      summarize(n_rows = n(), n_games = sum(games)) |>
+      mutate(grp = as.character(refNum)), 
+    by = "grp"
+  ) |> 
+  filter(n_games >= 20) |>     
+  ggplot(aes(sample = condval)) + # condval is the random effect value from gg search (Gemini)
+  geom_qq(size = 0.5) + 
+  geom_qq_line(color = "red") + 
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Filter referees with more than 20 games")
+
+p1b <- as.data.frame(ranef(yellow_nb)) |> # cols: grpvar, term, grp, condval, condsd
+  filter(grpvar == "refNum", term == "(Intercept)") |> 
+  mutate(grp = as.character(grp)) |> 
+  left_join(
+    soccer_complete |>
+      group_by(refNum) |>
+      summarize(n_rows = n(), n_games = sum(games)) |>
+      mutate(grp = as.character(refNum)), 
+    by = "grp"
+  ) |> 
+  filter(n_games >= 50) |>     
+  ggplot(aes(sample = condval)) + # condval is the random effect value from gg search (Gemini)
+  geom_qq(size = 0.5) + 
+  geom_qq_line(color = "red") + 
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Filter referees with more than 50 games")
+
+p2 <- as.data.frame(ranef(yellow_pois)) |> # cols: grpvar, term, grp, condval, condsd
+  filter(grpvar == "refNum", term == "(Intercept)") |> 
+  mutate(grp = as.character(grp)) |> 
+  left_join(
+    soccer_complete |>
+      group_by(refNum) |>
+      summarize(n_rows = n(), n_games = sum(games)) |>
+      mutate(grp = as.character(refNum)), 
+    by = "grp"
+  ) |> 
+  filter(n_games >= 20) |>     
+  ggplot(aes(sample = condval)) + # condval is the random effect value from gg search (Gemini)
+  geom_qq(size = 0.5) + 
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Poisson")
+  
+
+ggsave("yellow_refqq_filt.png", plot = p1 + p1b, width = 10, height = 5, dpi = 300)
+p1 + p1b
+```
+
+# 2. Model Ejection (binary)
+```{r}
+## We first transform the data into game-level data. 
+game_level <- soccer_complete |>
+    filter(ejections <= games) |>
+    select(playerShort, refNum, games, ejections, avg_rate, pos_group, leagueCountry) |>
+    drop_na(avg_rate, pos_group, leagueCountry) |>
+    mutate(no_ej = games - ejections) |>
+    pivot_longer(c(ejections, no_ej), names_to = "type", values_to = "count") |>
+    uncount(count) |> # if ejections count = 0 and no_ej = 1, then only keep row where type == no_ej (e.g.)
+    mutate(ejected = as.integer(type == "ejections")) |>
+    select(-type, -games)
+
+## Then fit the model 
+ejection_binom <- glmmTMB(ejected ~ avg_rate + pos_group + leagueCountry +
+                       (1 | playerShort) + (1 | refNum),
+                     family = binomial,
+                     data = game_level)
+```
+## Model Output
+```{r}
+summary(ejection_binom)$coefficients$cond
+as.data.frame(summary(ejection_binom)$coefficients$cond) |> 
+  kable(format = "latex", booktabs = TRUE) %>%
+  save_kable("ejc_fixed.tex")
+```
+
+## Model diagnostics 
+```{r}
+p1 <- game_level |>
+  ggplot(aes(sample = residuals(ejection_binom, type = "dunn-smyth"))) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Conditional Residuals")
+
+p2 <- game_level |>
+  mutate(resid = residuals(ejection_binom, type = "dunn-smyth"), 
+         predicted = predict(ejection_binom, type = "response")) |>
+  select(predicted, resid) |>
+  ggplot(aes(x = predicted, y = resid)) +
+  geom_point() +
+  geom_smooth() +
+  theme_bw() +
+  labs(x= "Predicted",
+       y = "Dunn-Smyth Residuals",
+       title = "Randomzied Quantile Residual")
+
+p3 <- as.data.frame(ranef(ejection_binom)$cond$playerShort) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted Player Random Effects")
+
+p4 <- as.data.frame(ranef(ejection_binom)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted Referee Random Effects")
+
+ggsave("ejc_modeldiag.pdf", plot = p1 + p2 + p3 + p4, width = 10, height = 7, dpi = 100)
+ggsave("ejc_modeldiag.png", plot = p1 + p2 + p3 + p4, width = 10, height = 7, dpi = 300)
+p1 + p2 + p3 + p4
+```
+
+### Conditonal Residual 
+```{r}
+p1 <- game_level |>
+  ggplot(aes(sample = residuals(ejection_binom, type = "dunn-smyth"))) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Conditional residuals for Logistic Mixed Model, \n normal QQ plot")
+
+ggsave("ejc_condres.pdf", plot = p1, width = 7, height = 4)
+p1
+```
+
+### Randomized Quantile Residual 
+```{r}
+p1 <- game_level |>
+  mutate(resid = residuals(ejection_binom, type = "dunn-smyth"), 
+         predicted = predict(ejection_binom, type = "response")) |>
+  select(predicted, resid) |>
+  ggplot(aes(x = predicted, y = resid)) +
+  geom_point() +
+  geom_smooth() +
+  theme_bw() +
+  labs(x= "Predicted",
+       y = "Dunn-Smyth Residuals",
+       title = "Randomzied Quantile Residual for Logistic Mixed Model, \n normal QQ plot")
+
+ggsave("ejc_quantile.pdf", plot = p1, width = 7, height = 4)
+p1
+```
+
+### Random Effects for Player 
+```{r}
+p1 <- as.data.frame(ranef(ejection_binom)$cond$playerShort) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted player random effects for Logistic Mixed Model, \n normal QQ plot")
+
+ggsave("ejc_playerqq.pdf", plot = p1, width = 7, height = 4)
+p1
+```
+
+### Random Effects for Refs
+```{r}
+p1 <- as.data.frame(ranef(ejection_binom)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line(color = "red") +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted referee random effects for Logistic Mixed Model, \n normal QQ plot")
+
+ggsave("ejc_refqq.pdf", plot = p1, width = 7, height = 4)
+p1
+```
+
+#### Add random slope 
+```{r}
+ejection_randslope <- glmmTMB(ejected ~ avg_rate + pos_group + leagueCountry +
+                       (1 | playerShort) + (pos_group | refNum),
+                     family = binomial,
+                     data = game_level)
+```
+
+```{r}
+as.data.frame(ranef(ejection_binom)$cond$refNum) |> 
+  ggplot(aes(sample = `(Intercept)`)) +
+  geom_qq(size=0.5) +
+  geom_qq_line() +
+  theme_bw() +
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Predicted random effects, \n normal QQ plot")
+```
+
+#### Filter referee with more than a number of games
+```{r}
+p1 <- as.data.frame(ranef(ejection_binom)) |> # cols: component, grpvar, term, grp, condval, condsd
+  filter(grpvar == "refNum", term == "(Intercept)") |> 
+  mutate(grp = as.character(grp)) |> 
+  left_join(
+    soccer_complete |>
+      filter(ejections <= games) |>
+      select(playerShort, refNum, games, ejections, 
+             avg_rate, pos_group, height, weight, leagueCountry) |>
+      drop_na(avg_rate, pos_group, leagueCountry) |>
+      mutate(no_ej = games - ejections) |>
+      pivot_longer(c(ejections, no_ej), names_to = "type", values_to = "count") |>
+      uncount(count) |>
+      mutate(ejected = as.integer(type == "ejections")) |>
+      group_by(refNum) |>
+      summarize(n_games = n()) |>
+      mutate(grp = as.character(refNum)), 
+    by = "grp"
+  ) |> 
+  filter(n_games >= 50) |>
+  ggplot(aes(sample = condval)) + # condval is the random effect value from gg search (Gemini)
+  geom_qq(size = 0.5) + 
+  geom_qq_line(color = "red") + 
+  theme_bw() + 
+  labs(x= "Theoretical normal quantiles",
+       y = "Observed residual quantiles",
+       title = "Filter referees with more than 50 games")
+
+ggsave("ejc_refqq_filter.png", plot = p1, width = 7, height = 4, dpi = 300)
+p1
+```
+
+# Hypothesis Testing
+In this case, Wald test is equivalent to a LRT.
+```{r}
+## Yellow card and skin tone
+yellow_nb_red <- glmmTMB(yellowCards ~ pos_group + leagueCountry +
+                           (1 | playerShort) + (1 | refNum) +
+                           offset(log(games)),
+                        family = nbinom2,
+                        data = soccer_complete)
+twologlik_nb <- 2 * as.numeric(logLik(yellow_nb))
+twologlik_nb_red <- 2 * as.numeric(logLik(yellow_nb_red))
+
+## Ejection (binary) and skin tone
+ejection_binom_red <- glmmTMB(ejected ~ pos_group + leagueCountry +
+                                (1 | playerShort) + (1 | refNum),
+                             family = binomial,
+                             data = game_level)
+twologlik_binom <- 2 * as.numeric(logLik(ejection_binom))
+twologlik_binom_red <- 2 * as.numeric(logLik(ejection_binom_red))
+
+## p-values 
+pchisq(twologlik_nb - twologlik_nb_red, 1, lower.tail=F)
+pchisq(twologlik_binom - twologlik_binom_red, 1, lower.tail=F)
+```
+
+We could also double check with the p-value from this model summary output to check Wald test result.
+```{r}
+summary(yellow_nb)$coefficients$cond
+summary(ejection_binom)$coefficients$cond
+```
+
+## Rate Ratio, Odds ratio, and 95% CI 
+```{r}
+exp(confint(yellow_nb, parm = "beta_"))
+exp(confint(ejection_binom, parm = "beta_"))
+```
+
