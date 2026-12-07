@@ -35,6 +35,7 @@ Referees' racial bias towards players has been a pressing challenge in every spo
 
 ## References
 Silberzahn, R., Uhlmann, E. L., Martin, D. P., Anselmi, P., Aust, F., Awtrey, E., … Nosek, B. A. (2018). Many analysts, one data set: Making transparent how variations in analytic choices affect results. *Advances in Methods and Practices in Psychological Science, 1*(3), 337–356. https://doi.org/10.1177/2515245917747646
+
 Wu, S., & Reinhart, A. (2024, June 25). *Bias in soccer refereeing*. CMU S&DS Data Repository. https://cmustatistics.github.io/data-repository/psychology/many-analysts.html 
 
 This analysis is submitted as the final project for Generalized Linear Models (Fall 2026-2027) at Wake Forest University. 
